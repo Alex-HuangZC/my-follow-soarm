@@ -1,0 +1,11 @@
+{
+  "units": "deg",
+  "joints": [
+    {"actuator": "shoulder_pan",  "motor_id": 1, "direction": 1, "scale": 1.0,   "offset_deg": 0, "limits_deg": [-90, 90]},
+    {"actuator": "shoulder_lift", "motor_id": 2, "direction": 1, "scale": 1.0,   "offset_deg": 0, "limits_deg": [-85, 85]},
+    {"actuator": "elbow_flex",    "motor_id": 3, "direction": 1, "scale": 1.0,   "offset_deg": 0, "limits_deg": [-85, 85]},
+    {"actuator": "wrist_flex",    "motor_id": 4, "direction": 1, "scale": 1.0,   "offset_deg": 0, "limits_deg": [-85, 85]},
+    {"actuator": "wrist_roll",    "motor_id": 5, "direction": 1, "scale": 0.889, "offset_deg": 0, "limits_deg": [-130, 130]},
+    {"actuator": "gripper",       "motor_id": 6, "points_deg": [[-10, 36.32], [45, 84.06], [100, 131.8]], "limits_deg": [40, 125]}
+  ]
+}

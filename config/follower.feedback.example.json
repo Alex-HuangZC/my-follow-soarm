@@ -1,0 +1,4 @@
+{
+  "follower_port": "/dev/serial/by-id/REPLACE_WITH_FOLLOWER_USB_ID",
+  "calibration_file": "/absolute/path/to/so101_follower_arm.json"
+}
