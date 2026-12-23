@@ -9,9 +9,11 @@ from unittest.mock import patch
 import mujoco.viewer
 
 import single_joint_trial as trial
+from inputs.gamepad import REQUIRED_AXES, RX, X, Z
 from manual_reset_guide import print_stored_goal_screen
 
 MIRROR_ELBOW_TICKS = 2866
+NEUTRAL_PAD = dict.fromkeys(REQUIRED_AXES, 0.0) | {Z: -1.0}
 
 
 class PairBus:
@@ -133,7 +135,8 @@ class PairTest(unittest.TestCase):
     def test_guide_matches_preload_check(self):
         for actual, goal, ready in ((2016, 2012, True), (2011, 2028, True),
                                     (2011, 1994, True), (2011, 2029, False),
-                                    (1850, 1849, False), (2101, 2100, False)):
+                                    (1850, 1849, True), (2101, 2100, True),
+                                    (1552, 1553, False), (2995, 2994, False)):
             with self.subTest(actual=actual, goal=goal), contextlib.redirect_stdout(io.StringIO()):
                 self.bus.positions["gripper"] = actual
                 self.bus.goals["gripper"] = goal
@@ -266,6 +269,21 @@ class PairTest(unittest.TestCase):
         self.assertEqual(self.bus.writes[1], ("ALL_OFF", None, 0))
         self.assertFalse(any(self.bus.torque.values()))
 
+    def test_live_mirror_stays_open_when_gripper_starts_near_closed_limit(self):
+        self.bus.positions["gripper"] = self.bus.goals["gripper"] = 1550
+        statuses = self.run_mirror([(101, "P"), (101.3, "A"), (102, "S")],
+                                   gamepad=SimpleNamespace(poll=lambda now: NEUTRAL_PAD))
+        self.assertTrue(any("BLOCKED: gripper: 1550 ticks | start " in s[2] for s in statuses))
+        self.assertFalse(any("READY" in s[2] for s in statuses))
+        self.assertFalse(self.bus.writes)
+        self.assertFalse(any(self.bus.torque.values()))
+
+    def test_gamepad_ready_without_half_open_gripper(self):
+        self.bus.positions["gripper"] = 1700
+        statuses = self.run_mirror([(102, "S")], gamepad=SimpleNamespace(poll=lambda now: NEUTRAL_PAD))
+        self.assertTrue(any("READY" in s[2] for s in statuses))
+        self.assertFalse(self.bus.writes)
+
     def test_matched_goals_skip_preload(self):
         self.bus.goals["wrist_roll"] += 1
         self.run_mirror([(101, "P"), (101.3, "A"), (102, "S")], stored_elbow=MIRROR_ELBOW_TICKS)
@@ -283,7 +301,7 @@ class PairTest(unittest.TestCase):
             self.assertLessEqual(high, min(positions[j] + 682, cal.range_max - 55))
         self.assertLess(bounds["elbow_flex"][1][0], MIRROR_ELBOW_TICKS - 341)
         self.assertLess(bounds["elbow_flex"][1][1], MIRROR_ELBOW_TICKS + 341)
-        with self.assertRaisesRegex(trial.ArmBlocked, "elbow_flex: starting pose or goal too close"):
+        with self.assertRaisesRegex(trial.ArmBlocked, r"elbow_flex: 2892 ticks \| start "):
             trial.mirror_pose(self.env, self.rows, self.bus, {**positions, "elbow_flex": 2892}, 682)
         self.bus.positions["shoulder_pan"] = self.bus.goals["shoulder_pan"] = 2121
         statuses = self.run_mirror([(101, "P"), (101.3, "A"), (102, "R"), (102.8, "S")],
@@ -351,8 +369,32 @@ class PairTest(unittest.TestCase):
         self.assertTrue(any(s[2].count("[FIXED]") == 5 for s in statuses))
         self.assertFalse(any(self.bus.torque.values()))
 
+    def test_gamepad_cancels_arm_if_a_stick_leaves_neutral_after_review(self):
+        self.run_mirror([(101, "P"), (101.3, "A"), (102, "S")],
+                        stored_elbow=MIRROR_ELBOW_TICKS,
+                        gamepad=SimpleNamespace(poll=lambda now: (
+                            NEUTRAL_PAD if now < 101.15 else NEUTRAL_PAD | {RX: 1.0}
+                        )))
+        self.assertEqual(self.bus.writes, [])
+
+    def test_gamepad_drives_only_selected_axis_and_releases_on_disconnect(self):
+        def poll(now):
+            if now >= 102:
+                return None
+            return NEUTRAL_PAD | {X: 1.0} if now > 101.5 else NEUTRAL_PAD
+
+        self.run_mirror([(101, "P"), (101.3, "A")], stored_elbow=MIRROR_ELBOW_TICKS,
+                        drag=True, gamepad=SimpleNamespace(poll=poll))
+        goals = [(j, v) for reg, j, v in self.bus.writes if reg == "Goal_Position"]
+        self.assertTrue(goals)
+        self.assertEqual({j for j, _ in goals}, {"wrist_roll"})
+        self.assertTrue(all(1992 <= v <= 2104 for _, v in goals))
+        for joint in trial.ALL_JOINTS:
+            self.assertIn(("Torque_Enable", joint, 0), self.bus.writes)
+        self.assertFalse(any(self.bus.torque.values()))
+
     def run_mirror(self, events, move_again=False, stored_elbow=2418, drag=False, hold_motor_3=False,
-                   only_motor_3=False, wide_degrees=0):
+                   only_motor_3=False, wide_degrees=0, gamepad=None):
         statuses = []
         self.bus.allowed = trial.ALL_JOINTS
         self.bus.calibration["elbow_flex"] = SimpleNamespace(range_min=881, range_max=3058)
@@ -392,7 +434,7 @@ class PairTest(unittest.TestCase):
                 patch.object(trial, "time", SimpleNamespace(monotonic=lambda: clock.t, sleep=sleep)):
             trial.global_trial_viewer(self.env, self.rows, self.bus, six_axis=True, from_current=True,
                                       hold_motor_3=hold_motor_3, only_motor_3=only_motor_3,
-                                      wide_degrees=wide_degrees)
+                                      wide_degrees=wide_degrees, gamepad=gamepad)
         self.assertEqual(events, [])
         return statuses
 

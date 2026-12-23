@@ -13,6 +13,7 @@ import time
 import mujoco
 
 from arm_start_trace import print_arm_trace, trace_arm_start
+from inputs.gamepad import GamepadMapper, LinuxJoystick, is_neutral, valid_axes
 from preview_joints import CONFIG, align_virtual_pose, convert_targets, load_mapping
 from readonly_feedback import FEEDBACK_HZ, open_feedback, read_angles
 from so101_pick_place_env import SO101PickPlaceEnv
@@ -32,6 +33,7 @@ EXTENDED_TRAVEL_TICKS = math.floor(15 * TICKS_PER_DEGREE)
 WIDE_TRAVEL_TICKS = math.floor(30 * TICKS_PER_DEGREE)
 JAW_STEP_TICKS = 2
 SIX_AXIS_HZ = 60
+GAMEPAD_LIVE_SPEED = 0.18
 FOLLOW_HOLD_TICKS = 51
 FOLLOW_RESUME_TICKS = 45
 FOLLOW_HARD_TICKS = FOLLOW_HOLD_TICKS + TRIAL_STEP_TICKS
@@ -520,8 +522,7 @@ class ArmBlocked(RuntimeError):
 
 
 def startup_bounds(joint, cal):
-    if joint == "gripper":
-        return max(cal.range_min, 1850), min(cal.range_max, 2100)
+    # All axes use their calibrated bounds; the jaw has no special startup band.
     return cal.range_min, cal.range_max
 
 
@@ -770,9 +771,12 @@ def wide_trial_limits(row, cal, origin, goal, model_limits, travel=WIDE_TRAVEL_T
     # Leave one full tracking-error allowance before the mapped or calibrated limits.
     low = max(cal.range_min, math.ceil(midpoint + max(lo, min(mapped_limits)) * TICKS_PER_DEGREE))
     high = min(cal.range_max, math.floor(midpoint + min(hi, max(mapped_limits)) * TICKS_PER_DEGREE))
-    margin = FOLLOW_HARD_TICKS
-    low = max(low + margin, origin - travel)
-    high = min(high - margin, origin + travel)
+    low += FOLLOW_HARD_TICKS
+    high -= FOLLOW_HARD_TICKS
+    if not low < origin < high:
+        raise ArmBlocked(f"{joint}: {origin} ticks | start {low + 1}..{high - 1}")
+    low = max(low, origin - travel)
+    high = min(high, origin + travel)
     if not low < min(origin, goal) <= max(origin, goal) < high:
         raise ArmBlocked(f"{joint}: starting pose or goal too close to the travel limits")
     # The neutral slider maps to the existing goal, not to a fresh goal write.
@@ -794,24 +798,23 @@ def mirror_pose(env, rows, bus, positions, travel, goals=None):
         angles[joint] = (positions[joint] - center) / TICKS_PER_DEGREE
     env.data.qvel[:] = 0
     boundary = align_virtual_pose(env, rows, angles)
-    if boundary:
-        raise ArmBlocked("CLAMPED: " + ", ".join(boundary))
+    # Report the usable start interval even when the preview had to clamp a joint.
     for row in rows:
         joint = row["actuator"]
         cal = bus.calibration[joint]
-        lo, hi = startup_bounds(joint, cal)
         pos = positions[joint]
-        if not lo <= pos <= hi:
-            raise ArmBlocked(f"{joint}: need {lo}..{hi} ticks")
         actuator = env.model.actuator(joint).id
         goal = pos if goals is None else goals[joint]
         limits[joint] = wide_trial_limits(row, cal, pos, goal, env.model.actuator_ctrlrange[actuator], travel)
+    if boundary:
+        raise ArmBlocked("CLAMPED: " + ", ".join(boundary))
     return limits
 
 
 def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, extended=False,
                         wide=False, wide_degrees=0,
-                        from_current=False, hold_motor_3=False, only_motor_3=False):
+                        from_current=False, hold_motor_3=False, only_motor_3=False,
+                        gamepad=None):
     import mujoco.viewer as viewer_api
 
     model, data = env.model, env.data
@@ -831,10 +834,16 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
         raise ValueError("60-degree trials require a live start")
     if ((extended or wide) and not six_axis) or (extended and wide):
         raise ValueError("Select one six-axis range")
+    if gamepad is not None and (not from_current or extended or wide or hold_motor_3 or only_motor_3):
+        raise ValueError("Gamepad live control requires the six-axis live start")
     degrees = wide_degrees if wide else 15 if extended else 5
     guarded_travel = math.floor(degrees * TICKS_PER_DEGREE)
     title = f"SIX AXES +/-{degrees} deg" if six_axis else "ROUND 3"
     joints = ALL_JOINTS if six_axis else WRIST_PAIR if wrist_pair else ARM_JOINTS
+    gamepad_mapper = None
+    gamepad_ids = [model.actuator(joint).id for joint in joints] if gamepad is not None else []
+    if gamepad is not None:
+        title += " | GAMEPAD"
     held_joints = set()
     if hold_motor_3 or only_motor_3:
         if bus.motors["elbow_flex"].id != 3:
@@ -855,13 +864,16 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
     initial = read_pose(bus, ())
     origins = {joint: initial[joint] for joint in joints}
     calibrations = {joint: bus.calibration[joint] for joint in joints}
+    if gamepad is not None:
+        guarded_travel = max(cal.range_max - cal.range_min for cal in calibrations.values())
+        title = "SIX AXES | FULL MAPPED RANGE | GAMEPAD"
     wide_goals = check_stored_goals(bus, joints, origins) if wide and not from_current else None
     goal_bounds = {}
     references, actuators, gains = {}, {}, {}
     align_virtual_pose(env, rows, read_angles(bus))
     for joint in joints:
         cal = calibrations[joint]
-        if not cal.range_min <= origins[joint] <= cal.range_max:
+        if not from_current and not cal.range_min <= origins[joint] <= cal.range_max:
             raise RuntimeError(f"{joint}: current position is outside calibration")
         row = row_by_joint[joint]
         if from_current:
@@ -960,6 +972,8 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                  if wrist_pair else "GLOBAL TRIAL: motors 1-5 only; gripper motor 6 remains torque-off.")
         if six_axis:
             label = f"{title}: motors 1-6. Empty the jaw. Keep hands away."
+        if gamepad is not None:
+            label += " GAMEPAD CONTROL; viewer sliders are ignored."
         arm_keys = "P to review, then A" if from_current else "A"
         print(label + f" Support the arm and clear the work area. Press {arm_keys} to ARM, "
               "R to return all sliders to this pose, or S to STOP.", flush=True)
@@ -972,7 +986,8 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
             view_data = mujoco.MjData(view_model)
             view_data.qpos[:] = data.qpos
             mujoco.mj_forward(view_model, view_data)
-            print("CONTROL: relative sliders [-1, 1]; 0 = captured pose", flush=True)
+            if gamepad is None:
+                print("CONTROL: relative sliders [-1, 1]; 0 = captured pose", flush=True)
         with viewer_api.launch_passive(view_model, view_data, key_callback=key_callback) as viewer, ExitStack() as cleanup:
             def trial_status(state):
                 if with_jaw:
@@ -999,7 +1014,7 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                         view_data.qpos[:] = data.qpos
                         view_data.qvel[:] = data.qvel
                         view_data.time = data.time
-                        if armed_at is None:
+                        if armed_at is None or gamepad is not None:
                             view_data.ctrl[:] = 0
                         mujoco.mj_forward(view_model, view_data)
                 viewer.sync()
@@ -1026,6 +1041,10 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                         confirm_until = 0.0
                         print(f"PRELOAD FAULT: late feedback error: {exc}. Verified all six OFF.", flush=True)
                         continue
+                    snapshot = gamepad.poll(time.monotonic()) if gamepad is not None else None
+                    if gamepad is not None and active and not valid_axes(snapshot):
+                        print("GAMEPAD STOP: input lost; releasing torque, no automatic restart.", flush=True)
+                        break
                     if from_current and not active:
                         moving = (not stable_since or start - last_sample > 0.1
                                   or any(abs(positions[j] - origins[j]) > ARM_POSE_STABILITY_TICKS for j in joints))
@@ -1043,6 +1062,10 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                         else:
                             ready = start - stable_since >= 0.4
                             state = "READY - P to review" if ready else "WAIT - keep still"
+                            if ready and gamepad is not None and not is_neutral(snapshot):
+                                ready = False
+                                confirm_until = 0.0
+                                state = "WAIT GAMEPAD NEUTRAL" if valid_axes(snapshot) else "WAIT GAMEPAD"
                         if preload_locked:
                             ready = False
                             confirm_until = 0.0
@@ -1071,11 +1094,12 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                             mirror_state = state
                             values = ["Present (ticks)"] + [str(positions[j]) for j in joints]
                             viewer.set_texts((mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                                              f"LIVE MIRROR | OFF | {state}\n{joint_labels}", "\n".join(values)))
+                                              f"{title} | OFF | {state}\n{joint_labels}" if gamepad is not None
+                                              else f"LIVE MIRROR | OFF | {state}\n{joint_labels}", "\n".join(values)))
                             next_display = start + 0.1
                     last_sample = start
                     if active:
-                        if held_joints:
+                        if held_joints or gamepad is not None:
                             for j in joints:
                                 gap = abs(positions[j] - previous[j])
                                 if j not in peak_gaps or gap > peak_gaps[j][0]:
@@ -1120,8 +1144,13 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                                     view_data.ctrl[:] = 0
                                 for joint in joints:
                                     data.ctrl[actuators[joint]] = references[joint]
-                                print("RETURN: all slider targets reset to the trial start", flush=True)
-                            if from_current:
+                                if gamepad_mapper is not None:
+                                    gamepad_mapper.reset(data.ctrl[gamepad_ids])
+                                print("RETURN: all targets reset to the trial start", flush=True)
+                            if gamepad_mapper is not None:
+                                if guard.held_since is None:
+                                    data.ctrl[gamepad_ids] = gamepad_mapper.update(snapshot, period)
+                            elif from_current:
                                 for held_joint in held_joints:
                                     view_data.ctrl[actuators[held_joint]] = 0
                                 for joint, actuator in actuators.items():
@@ -1164,7 +1193,8 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                                 previous[joint] = goal
                         if start >= next_display:
                             if with_jaw:
-                                lines = ["Slider  |  Goal  |  Actual (deg)  |  Ticks  |  Step"]
+                                source = "Pad" if gamepad is not None else "Slider"
+                                lines = [f"{source}  |  Goal  |  Actual (deg)  |  Ticks  |  Step"]
                                 for j in joints:
                                     goal_deg = (previous[j] - origins[j]) / TICKS_PER_DEGREE
                                     actual_deg = (positions[j] - origins[j]) / TICKS_PER_DEGREE
@@ -1204,6 +1234,9 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                                 raise ArmBlocked("Support moved; realign before enabling")
                         current = {joint: positions[joint] for joint in joints}
                         return_to_origin.clear()
+                        if gamepad is not None and not is_neutral(gamepad.poll(time.monotonic())):
+                            print("ARM BLOCKED: gamepad must be connected and neutral.", flush=True)
+                            continue
                         if from_current:
                             if stop.is_set() or not viewer.is_running():
                                 break
@@ -1240,8 +1273,16 @@ def global_trial_viewer(env, rows, bus, *, wrist_pair=False, six_axis=False, ext
                         with viewer.lock():
                             for joint in joints:
                                 data.ctrl[actuators[joint]] = references[joint]
+                            if gamepad is not None:
+                                gamepad_mapper = GamepadMapper(
+                                    data.ctrl[gamepad_ids], model.actuator_ctrlrange[gamepad_ids],
+                                    speed=GAMEPAD_LIVE_SPEED,
+                                )
                         if stop.is_set() or not viewer.is_running():
                             break
+                        if gamepad is not None and not is_neutral(gamepad.poll(time.monotonic())):
+                            print("ARM BLOCKED: gamepad changed after review.", flush=True)
+                            continue
                         trace = ()
                         try:
                             with trace_arm_start(bus, joints) as trace:
@@ -1313,6 +1354,8 @@ def main():
                             help="Live start: hold motor 3 at the verified goal while armed; ignore its slider")
     comparison.add_argument("--only-motor-3", action="store_true",
                             help="Live start: only motor 3 accepts slider input; all six motors powered when armed")
+    parser.add_argument("--gamepad", action="store_true",
+                        help="Use DualSense targets across the mapped six-axis live range")
     parser.add_argument("--motor-id", type=int, choices=range(1, 6),
                         help="Select one arm joint (trial default: motor 1)")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1323,7 +1366,7 @@ def main():
     mode.add_argument("--wrist-gripper-trial", action="store_true",
                       help="Round 3: only motors 5 and 6; requires a supported arm and preloaded jaw")
     mode.add_argument("--six-axis-trial", action="store_true",
-                      help="Small-range trial of all six motors, including the empty gripper")
+                      help="Six axes with empty gripper: +/-5 deg sliders or mapped range with --gamepad")
     mode.add_argument("--six-axis-15", action="store_true",
                       help="Second empty six-axis trial: +/-15 motor deg with unchanged slew limits")
     mode.add_argument("--six-axis-30", action="store_true",
@@ -1350,6 +1393,9 @@ def main():
         parser.error("--from-current requires a six-axis trial")
     if (args.hold_motor_3 or args.only_motor_3) and not args.from_current:
         parser.error("Motor 3 comparisons require --from-current")
+    if args.gamepad and (not args.from_current or not args.six_axis_trial
+                         or args.hold_motor_3 or args.only_motor_3):
+        parser.error("--gamepad requires --six-axis-trial --from-current")
     if six_axis and args.motor_id is not None:
         parser.error("Six-axis trials cannot be combined with --motor-id")
     env = SO101PickPlaceEnv()
@@ -1357,7 +1403,11 @@ def main():
         with_jaw = args.wrist_gripper_trial or six_axis
         mapping = CONFIG.with_name("gripper.preview.local.json") if with_jaw else CONFIG
         rows = load_mapping(env.model, mapping)
-        with open_feedback(args.feedback_config, rows) as bus:
+        with ExitStack() as cleanup:
+            gamepad = LinuxJoystick() if args.gamepad else None
+            if gamepad is not None:
+                cleanup.callback(gamepad.close)
+            bus = cleanup.enter_context(open_feedback(args.feedback_config, rows))
             if args.inspect:
                 report = inspect_registers(bus)
                 report["Present_Voltage"] = {name: value / 10 for name, value in report["Present_Voltage"].items()}
@@ -1368,7 +1418,7 @@ def main():
                 global_trial_viewer(env, rows, bus, wrist_pair=args.wrist_gripper_trial,
                                     six_axis=six_axis, extended=args.six_axis_15, wide_degrees=wide_degrees,
                                     from_current=args.from_current, hold_motor_3=args.hold_motor_3,
-                                    only_motor_3=args.only_motor_3)
+                                    only_motor_3=args.only_motor_3, gamepad=gamepad)
             elif args.capture_gripper_home:
                 gripper_home(env, bus, args.feedback_config, capture=True)
             else:
